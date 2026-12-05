@@ -1,0 +1,48 @@
+name: Build DualPhone Bridge
+on: [push, workflow_dispatch]
+
+jobs:
+  ios:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shared crypto and model tests
+        run: |
+          cd ios
+          swiftc DualPhoneCompanion/Crypto.swift DualPhoneCompanion/Models.swift Tests/main.swift -o /tmp/dpbtests
+          /tmp/dpbtests
+      - name: Build unsigned app
+        run: |
+          cd ios
+          xcodebuild -project DualPhoneCompanion.xcodeproj -target DualPhoneCompanion -configuration Release \
+            -sdk iphoneos SYMROOT="$PWD/build" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+      - name: Package unsigned IPA (must be signed before installing)
+        run: |
+          cd ios/build
+          mkdir Payload && cp -R Release-iphoneos/DualPhoneCompanion.app Payload/
+          zip -qry DPB-Companion-unsigned.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DPB-Companion-unsigned-ipa
+          path: ios/build/DPB-Companion-unsigned.ipa
+
+  android:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y android-sdk-platform-23 aapt apksigner zipalign dalvik-exchange dexdump libandroid-json-org-java
+          mkdir -p "$HOME/tools/k19" && cd "$HOME/tools/k19"
+          npm pack kotlin-compiler@1.9.25 && tar xzf kotlin-compiler-1.9.25.tgz && chmod +x package/bin/*
+          pip install --break-system-packages cryptography
+      - name: Tests
+        run: bash android/test.sh
+      - name: APK
+        # CI signs with a throwaway key, so this APK cannot update one signed with your own key.
+        run: KEYPASS="ci-$RANDOM$RANDOM" KEYSTORE="$RUNNER_TEMP/ci.keystore" bash android/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DPB-Gateway-ci-apk
+          path: dist/DPB-Gateway-1.0.0.apk
