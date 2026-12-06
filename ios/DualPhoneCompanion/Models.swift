@@ -8,7 +8,7 @@ struct SmsMessage: Codable, Identifiable, Equatable {
     var incoming: Bool
     /// pending, queued, sent, delivered, failed, unknown
     var status: String
-    var threadKey: String { threadKey(for: peer) }
+    var threadKey: String { conversationKey(for: peer) }
 }
 
 /// Last 10 digits, so 0912..., +98912... and 0098912... are the same number.
@@ -32,7 +32,7 @@ func numberKey(_ text: String) -> String {
 }
 
 /// Conversation id: numbers are merged by value, named senders (letters) stay as they are.
-func threadKey(for peer: String) -> String {
+func conversationKey(for peer: String) -> String {
     let key = numberKey(peer)
     return peer.contains(where: { $0.isLetter }) || key.isEmpty ? peer : key
 }

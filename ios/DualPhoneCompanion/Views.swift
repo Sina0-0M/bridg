@@ -435,7 +435,7 @@ struct ContactDetail: View {
             HStack {
                 Text(number).environment(\.layoutDirection, .leftToRight)
                 Spacer()
-                NavigationLink { ThreadView(key: threadKey(for: number), peer: number) } label: { Image(systemName: "message") }
+                NavigationLink { ThreadView(key: conversationKey(for: number), peer: number) } label: { Image(systemName: "message") }
                     .fixedSize()
                 Button { model.dial(number) } label: { Image(systemName: "phone.fill") }
                     .buttonStyle(.borderless).disabled(!model.connected)
