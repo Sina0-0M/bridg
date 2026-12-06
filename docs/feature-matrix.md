@@ -18,5 +18,8 @@ Test levels: **JVM** = automated test on the build machine. **Built** = compiles
 | Cellular call audio on iPhone | Not possible | none | none |
 | CallKit / PushKit | Not used | none | none |
 | VoIP calling between the phones | Not built (cannot reach cellular callers) | none | none |
-| Contact names | Not built | none | none |
+| Contact names (from Samsung, synced over Wi-Fi) | Supported | JVM (transfer) | Written |
+| Unread badges, search, delete conversation, copy code | Supported | none | Written |
+| Reply from notification, quick "call you later" SMS | Experimental (needs connection within ~20 s) | none | Written |
+| USSD codes | Experimental (Android 8+, operator dependent) | Built | Written |
 | SMS history from before installation | Not built (would need READ_SMS) | none | none |

@@ -1,5 +1,6 @@
 package ir.dpb.core
 
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -11,6 +12,8 @@ import java.util.concurrent.LinkedBlockingQueue
 
 interface CommandHandler {
     fun status(): JSONObject
+    /** Contacts as {n: name, p: [numbers]}, or null when the permission is missing. */
+    fun contacts(): List<JSONObject>?
     /** Must return {ok, code}. Called at most once per command id. */
     fun execute(id: String, type: String, message: JSONObject): JSONObject
 }
@@ -62,6 +65,10 @@ class DpbServer(
         val event = store.addEvent(kind, data, dedupKey) ?: return null
         sessions.filter { it.subscribed }.forEach { it.send(event.toMessage()) }
         event
+    }
+
+    fun broadcast(message: JSONObject) {
+        sessions.filter { it.authenticated }.forEach { it.send(message) }
     }
 
     fun broadcastStatus() {
@@ -154,7 +161,22 @@ class DpbServer(
                     subscribed = true
                     send(JSONObject().put("type", "sync.done").put("lastSeq", after))
                 }
-                "sms.send", "call.dial", "call.answer", "call.end" -> {
+                "contacts.get" -> {
+                    val list = handler.contacts()
+                    if (list == null) { send(JSONObject().put("type", "contacts.denied")); return }
+                    val sorted = list.sortedBy { it.toString() }
+                    val hash = DpbCrypto.sha256Hex(sorted.joinToString("\n"))
+                    if (message.optString("hash") == hash) {
+                        send(JSONObject().put("type", "contacts.same").put("hash", hash))
+                    } else {
+                        val chunks = sorted.chunked(100).ifEmpty { listOf(emptyList()) }
+                        chunks.forEachIndexed { i, chunk ->
+                            send(JSONObject().put("type", "contacts").put("hash", hash).put("part", i)
+                                .put("parts", chunks.size).put("items", JSONArray(chunk)))
+                        }
+                    }
+                }
+                "sms.send", "call.dial", "call.answer", "call.end", "ussd.send" -> {
                     if (id.length !in 8..64) {
                         send(result(false, "bad_id").put("type", "result").put("ref", id)); return
                     }

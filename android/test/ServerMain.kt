@@ -8,6 +8,9 @@ fun main() {
     lateinit var server: DpbServer
     server = DpbServer(MemoryStore(), object : CommandHandler {
         override fun status() = JSONObject().put("executed", executed.get())
+        override fun contacts() = (1..250).map {
+            JSONObject().put("n", "مخاطب $it").put("p", org.json.JSONArray(listOf("0912000%04d".format(it), "+98912000%04d".format(it))))
+        }
         override fun execute(id: String, type: String, message: JSONObject): JSONObject {
             executed.incrementAndGet()
             return result(true, "queued")

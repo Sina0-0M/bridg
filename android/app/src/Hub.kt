@@ -7,12 +7,14 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.Uri
+import android.provider.ContactsContract
 import android.os.BatteryManager
 import android.os.Bundle
 import android.telecom.TelecomManager
 import android.telephony.SmsManager
 import android.telephony.TelephonyManager
 import ir.dpb.core.*
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.Inet4Address
 import java.net.NetworkInterface
@@ -101,7 +103,25 @@ class Hub private constructor(val context: Context) : CommandHandler {
             .put("canSeeCalls", Compat.granted(context, permission.READ_PHONE_STATE))
             .put("canSeeNumbers", Compat.granted(context, permission.READ_CALL_LOG))
             .put("canDial", Compat.granted(context, permission.CALL_PHONE))
+            .put("canReadContacts", Compat.granted(context, permission.READ_CONTACTS))
             .put("canAnswer", Compat.granted(context, "android.permission.ANSWER_PHONE_CALLS"))
+    }
+
+    override fun contacts(): List<JSONObject>? {
+        if (!Compat.granted(context, permission.READ_CONTACTS)) return null
+        val byId = LinkedHashMap<Long, Pair<String, LinkedHashSet<String>>>()
+        val phone = ContactsContract.CommonDataKinds.Phone.CONTENT_URI
+        context.contentResolver.query(phone, arrayOf(ContactsContract.CommonDataKinds.Phone.CONTACT_ID,
+            ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME, ContactsContract.CommonDataKinds.Phone.NUMBER),
+            null, null, null)?.use { c ->
+            while (c.moveToNext() && byId.size < 4000) {
+                val number = c.getString(2)?.filterNot { it in " -()" }.orEmpty()
+                if (number.isEmpty()) continue
+                byId.getOrPut(c.getLong(0)) { (c.getString(1) ?: "") to LinkedHashSet() }.second.add(number)
+            }
+        }
+        return byId.values.filter { it.first.isNotBlank() }
+            .map { JSONObject().put("n", it.first).put("p", JSONArray(it.second.toList())) }
     }
 
     private fun cleanNumber(raw: String): String? =
@@ -120,6 +140,7 @@ class Hub private constructor(val context: Context) : CommandHandler {
             Compat.endCall(context) -> result(true, "end_requested")
             else -> result(false, "no_call")
         }
+        "ussd.send" -> ussd(id, message.optString("code"))
         else -> result(false, "unknown_command")
     }
 
@@ -149,6 +170,19 @@ class Hub private constructor(val context: Context) : CommandHandler {
         }
         log("sms handed to modem, ${parts.size} part(s)")
         return result(true, "queued")
+    }
+
+    private fun ussd(id: String, raw: String): JSONObject {
+        if (!Compat.granted(context, permission.CALL_PHONE)) return result(false, "no_permission")
+        val code = raw.trim()
+        if (!Regex("[*#][0-9*#]{1,30}#").matches(code)) return result(false, "bad_number")
+        if (calls.current() != "IDLE") return result(false, "busy")
+        UssdBridge.send(context, code, UssdBridge.Sink { ok, text ->
+            publish("ussd", JSONObject().put("cmdId", id).put("code", code).put("ok", ok)
+                .put("text", text).put("time", System.currentTimeMillis()), "ussd-$id")
+        })
+        log("ussd request passed to Android")
+        return result(true, "ussd_requested")
     }
 
     private fun dial(raw: String): JSONObject {

@@ -109,6 +109,22 @@ try:
     c2.send(type="sync", since=9999)
     check("client ahead of server gets full resync", len([m for m in c2.until("sync.done") if m["type"] == "event"]) == 3)
 
+    c2.send(type="contacts.get", hash="")
+    items, parts = [], 0
+    while True:
+        m = c2.recv()
+        if m["type"] == "contacts":
+            items += m["items"]; parts += 1; h = m["hash"]
+            if m["part"] == m["parts"] - 1: break
+    check("contacts arrive in chunks, Persian intact", len(items) == 250 and parts == 3 and items[0]["n"].startswith("مخاطب"))
+    c2.send(type="contacts.get", hash=h)
+    while True:
+        m = c2.recv()
+        if m["type"] != "event": break
+    check("unchanged contacts are not resent", m["type"] == "contacts.same")
+    c2.send(type="ussd.send", id=str(uuid.uuid4()), code="*140#", ts=int(time.time() * 1000))
+    check("ussd command accepted", c2.until("result")[-1]["ok"] is True)
+
     check("wrong pairing code rejected", Client(port, "0" * 20).closed())
 
     c3 = Client(port); c3.until("status")

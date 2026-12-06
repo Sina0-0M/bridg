@@ -5,10 +5,13 @@ import android.content.Context
 import android.content.Intent
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.database.ContentObserver
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.provider.ContactsContract
+import org.json.JSONObject
 import ir.dpb.core.DpbServer
 
 class GatewayService : Service() {
@@ -23,6 +26,16 @@ class GatewayService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private var registration: NsdManager.RegistrationListener? = null
     private var wakeLock: PowerManager.WakeLock? = null
+
+    private val notifyContacts = Runnable {
+        val hub = Hub.get(this)
+        hub.background { hub.server.broadcast(JSONObject().put("type", "contacts.changed")) }
+    }
+    private val contactObserver = object : ContentObserver(handler) {
+        override fun onChange(selfChange: Boolean) {
+            handler.removeCallbacks(notifyContacts); handler.postDelayed(notifyContacts, 3000)
+        }
+    }
 
     private val tick = object : Runnable {
         override fun run() {
@@ -61,6 +74,7 @@ class GatewayService : Service() {
         }
         (getSystemService(Context.NSD_SERVICE) as NsdManager).registerService(info, NsdManager.PROTOCOL_DNS_SD, listener)
         registration = listener
+        contentResolver.registerContentObserver(ContactsContract.Contacts.CONTENT_URI, true, contactObserver)
         handler.post(tick)
     }
 
@@ -69,6 +83,8 @@ class GatewayService : Service() {
     override fun onDestroy() {
         val hub = Hub.get(this)
         handler.removeCallbacks(tick)
+        handler.removeCallbacks(notifyContacts)
+        contentResolver.unregisterContentObserver(contactObserver)
         registration?.let { try { (getSystemService(Context.NSD_SERVICE) as NsdManager).unregisterService(it) } catch (_: Exception) {} }
         wakeLock?.let { if (it.isHeld) it.release() }
         hub.ble.stop()

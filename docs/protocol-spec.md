@@ -19,14 +19,18 @@ It is never sent over the network. A new code revokes the old one.
 | C→S | hello | name |
 | C→S | sync | since (last sequence number) |
 | C→S | status.get, ping | |
+| C→S | contacts.get | hash (of the copy held by the client) |
+| C→S | ussd.send | id, ts, code |
 | C→S | sms.send | id, ts, to, body |
 | C→S | call.dial | id, ts, number |
 | C→S | call.answer, call.end | id, ts |
 | S→C | welcome | lastSeq |
-| S→C | event | seq, kind (`sms`, `sms.status`, `call`), data |
+| S→C | event | seq, kind (`sms`, `sms.status`, `call`, `ussd`), data |
 | S→C | sync.done | lastSeq |
 | S→C | status | device, battery, charging, carrier, simReady, roaming, internet, callState, can* |
 | S→C | result | ref, cmd, ok, code, duplicate? |
+| S→C | contacts | hash, part, parts, items [{n, p[]}] (100 per frame) |
+| S→C | contacts.same, contacts.denied, contacts.changed | |
 | S→C | pong, error | code |
 
 ## Reliability

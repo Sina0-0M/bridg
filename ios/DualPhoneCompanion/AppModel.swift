@@ -4,9 +4,24 @@ import SwiftUI
 import UIKit
 import UserNotifications
 
+private struct OutboxItem {
+    var id: String
+    var to: String
+    var body: String
+    var created: Date
+}
+
+private struct ContactAssembly {
+    var hash: String
+    var total: Int
+    var parts: [Int: [Contact]] = [:]
+}
+
 @MainActor
 final class AppModel: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
-    @Published var data = Storage.load()
+    @Published var data = Storage.load() { didSet { updateBadge() } }
+    @Published var contacts = Storage.loadContacts()
+    @Published var contactsText = "هنوز دریافت نشده"
     @Published var status: GatewayStatus?
     @Published var connected = false
     @Published var connectionText = "متصل نیست"
@@ -26,10 +41,15 @@ final class AppModel: NSObject, ObservableObject, UNUserNotificationCenterDelega
     private var timer: Timer?
     private var synced = false
     private var background = UIBackgroundTaskIdentifier.invalid
+    private var outbox: [OutboxItem] = []
+    private var assembly: ContactAssembly?
+    private var lastBadge = -1
 
     override init() {
         super.init()
         UNUserNotificationCenter.current().delegate = self
+        registerCategories()
+        if !contacts.items.isEmpty { contactsText = "\(contacts.items.count) مخاطب" }
         ble.onState = { [weak self] text in MainActor.assumeIsolated { self?.bleText = text } }
         ble.onPacket = { [weak self] packet in MainActor.assumeIsolated { self?.handleAlert(packet) } }
         // Started here, not in a view, so that a background relaunch by iOS restores BLE.
@@ -39,6 +59,46 @@ final class AppModel: NSObject, ObservableObject, UNUserNotificationCenterDelega
     func log(_ line: String) {
         logLines.insert("\(Date().formatted(date: .omitted, time: .standard))  \(line)", at: 0)
         if logLines.count > 200 { logLines.removeLast() }
+    }
+
+    // MARK: - Names, unread
+
+    func name(for peer: String) -> String { contacts.name(for: peer) ?? peer }
+
+    func unread(_ key: String) -> Int {
+        let since = max(data.baseline, data.lastRead[key] ?? 0)
+        return data.messages.filter { $0.incoming && $0.threadKey == key && $0.time.timeIntervalSince1970 > since }.count
+    }
+
+    var unreadTotal: Int {
+        let since = data.baseline
+        var counts: [String: Int] = [:]
+        for message in data.messages where message.incoming {
+            let mark = max(since, data.lastRead[message.threadKey] ?? 0)
+            if message.time.timeIntervalSince1970 > mark { counts[message.threadKey, default: 0] += 1 }
+        }
+        return counts.values.reduce(0, +)
+    }
+
+    func markRead(_ key: String) {
+        let newest = data.messages.filter { $0.incoming && $0.threadKey == key }.map { $0.time.timeIntervalSince1970 }.max() ?? 0
+        let mark = max(Date().timeIntervalSince1970, newest)
+        guard data.lastRead[key] != mark else { return }
+        data.lastRead[key] = mark
+        Storage.save(data)
+    }
+
+    func deleteThread(_ key: String) {
+        data.messages.removeAll { $0.threadKey == key }
+        data.lastRead[key] = nil
+        Storage.save(data)
+    }
+
+    private func updateBadge() {
+        let total = unreadTotal
+        guard total != lastBadge else { return }
+        lastBadge = total
+        Task { try? await UNUserNotificationCenter.current().setBadgeCount(total) }
     }
 
     // MARK: - Lifecycle
@@ -72,6 +132,7 @@ final class AppModel: NSObject, ObservableObject, UNUserNotificationCenterDelega
         paired = true
         data = AppData()
         Storage.save(data)
+        clearContacts()
         if bleEnabled { ble.start() }
         reconnect()
         return true
@@ -84,7 +145,15 @@ final class AppModel: NSObject, ObservableObject, UNUserNotificationCenterDelega
         ble.stop()
         data = AppData()
         status = nil
+        outbox = []
         Storage.save(data)
+        clearContacts()
+    }
+
+    func clearContacts() {
+        contacts = ContactBook()
+        Storage.saveContacts(contacts)
+        contactsText = "هنوز دریافت نشده"
     }
 
     func setBle(_ on: Bool) {
@@ -134,6 +203,7 @@ final class AppModel: NSObject, ObservableObject, UNUserNotificationCenterDelega
                 self.connectionText = "متصل"
                 self.log("اتصال برقرار شد")
                 link.send(["type": "sync", "since": self.data.gatewaySeq])
+                self.flushOutbox()
             }
         }
         link.onMessage = { [weak self] message in MainActor.assumeIsolated { self?.handle(message) } }
@@ -144,7 +214,7 @@ final class AppModel: NSObject, ObservableObject, UNUserNotificationCenterDelega
                 self.connected = false
                 self.connectionText = reason
                 self.log(reason)
-                // An unanswered command is never resent automatically.
+                // An unanswered command is never resent as a new command; a queued one keeps its id.
                 for i in self.data.messages.indices where self.data.messages[i].status == "pending" {
                     self.data.messages[i].status = "unknown"
                 }
@@ -175,14 +245,41 @@ final class AppModel: NSObject, ObservableObject, UNUserNotificationCenterDelega
             }
         case "sync.done":
             synced = true
+            link?.send(["type": "contacts.get", "hash": contacts.hash])
         case "status":
             if let raw = try? JSONSerialization.data(withJSONObject: message),
                let value = try? JSONDecoder().decode(GatewayStatus.self, from: raw) { status = value }
         case "result":
             handleResult(message)
+        case "contacts.changed":
+            link?.send(["type": "contacts.get", "hash": contacts.hash])
+        case "contacts.same":
+            contactsText = "\(contacts.items.count) مخاطب"
+        case "contacts.denied":
+            contactsText = "روی سامسونگ مجوز مخاطبین داده نشده"
+        case "contacts":
+            receiveContacts(message)
         default:
             break
         }
+    }
+
+    private func receiveContacts(_ message: [String: Any]) {
+        guard let hash = message["hash"] as? String, let part = message["part"] as? Int,
+              let total = message["parts"] as? Int, total > 0, total < 500,
+              let items = message["items"] as? [[String: Any]] else { return }
+        if assembly?.hash != hash { assembly = ContactAssembly(hash: hash, total: total) }
+        assembly?.parts[part] = items.compactMap { item in
+            guard let name = item["n"] as? String, let numbers = item["p"] as? [String] else { return nil }
+            return Contact(name: name, numbers: numbers)
+        }
+        guard let current = assembly, current.parts.count == current.total else { return }
+        let all = (0..<current.total).flatMap { current.parts[$0] ?? [] }
+        contacts = ContactBook(hash: hash, items: all)
+        Storage.saveContacts(contacts)
+        contactsText = "\(all.count) مخاطب"
+        assembly = nil
+        log("مخاطبین به‌روز شد")
     }
 
     private func handleResult(_ message: [String: Any]) {
@@ -193,8 +290,9 @@ final class AppModel: NSObject, ObservableObject, UNUserNotificationCenterDelega
             "dial_requested": "درخواست شماره‌گیری به اندروید داده شد؛ وضعیت واقعی تماس را ببینید",
             "answer_requested": "درخواست پاسخ ارسال شد؛ صدا روی سامسونگ است",
             "end_requested": "درخواست قطع ارسال شد",
+            "ussd_requested": "کد ارسال شد؛ پاسخ اپراتور چند ثانیه دیگر می‌رسد",
             "no_permission": "مجوز لازم روی سامسونگ داده نشده",
-            "bad_number": "شماره نامعتبر است",
+            "bad_number": "شماره یا کد نامعتبر است",
             "bad_body": "متن خالی یا بیش از حد بلند است",
             "busy": "خط مشغول است",
             "not_ringing": "تماسی در حال زنگ نیست",
@@ -203,6 +301,7 @@ final class AppModel: NSObject, ObservableObject, UNUserNotificationCenterDelega
             "unknown_outcome": "نتیجه نامشخص است"
         ]
         commandText = names[code] ?? "خطا: \(code)"
+        if let ref = message["ref"] as? String { outbox.removeAll { $0.id == ref } }
         if message["cmd"] as? String == "sms.send", let ref = message["ref"] as? String,
            let i = data.messages.firstIndex(where: { $0.id == ref }),
            ["pending", "unknown"].contains(data.messages[i].status) {
@@ -226,19 +325,76 @@ final class AppModel: NSObject, ObservableObject, UNUserNotificationCenterDelega
     }
 
     func sendSms(to: String, body: String) -> Bool {
-        let id = UUID().uuidString
-        guard command("sms.send", id: id, ["to": to, "body": body]) else { return false }
-        data.messages.append(SmsMessage(id: id, peer: to.filter { !" -()".contains($0) }, body: body,
-                                        time: Date(), incoming: false, status: "pending"))
-        Storage.save(data)
+        guard connected else { commandText = "اتصال Wi-Fi برقرار نیست؛ فرمان ارسال نشد"; return false }
+        queueSms(to: to, body: body)
         return true
+    }
+
+    /// The message is stored first; the outbox resends the same command id until the gateway answers.
+    private func queueSms(to: String, body: String) {
+        let id = UUID().uuidString
+        let peer = to.filter { !" -()".contains($0) }
+        data.messages.append(SmsMessage(id: id, peer: peer, body: body, time: Date(), incoming: false, status: "pending"))
+        Storage.save(data)
+        outbox.append(OutboxItem(id: id, to: peer, body: body, created: Date()))
+        flushOutbox()
+    }
+
+    private func flushOutbox() {
+        for item in outbox {
+            if Date().timeIntervalSince(item.created) > 120 {
+                if let i = data.messages.firstIndex(where: { $0.id == item.id }), data.messages[i].status != "queued" {
+                    data.messages[i].status = "failed"
+                }
+                outbox.removeAll { $0.id == item.id }
+            } else if connected {
+                command("sms.send", id: item.id, ["to": item.to, "body": item.body])
+            }
+        }
+        Storage.save(data)
     }
 
     func dial(_ number: String) { command("call.dial", ["number": number]) }
     func answer() { command("call.answer") }
     func endCall() { command("call.end") }
+    func sendUssd(_ code: String) { command("ussd.send", ["code": code]) }
 
-    // MARK: - Alerts and notifications
+    // MARK: - Notifications
+
+    private func registerCategories() {
+        let reply = UNTextInputNotificationAction(identifier: "reply", title: "پاسخ", options: [],
+                                                  textInputButtonTitle: "ارسال", textInputPlaceholder: "متن پیامک")
+        let later = UNNotificationAction(identifier: "later", title: "پیامک: بعداً تماس می‌گیرم", options: [])
+        UNUserNotificationCenter.current().setNotificationCategories([
+            UNNotificationCategory(identifier: "SMS", actions: [reply], intentIdentifiers: [], options: []),
+            UNNotificationCategory(identifier: "CALL", actions: [later], intentIdentifiers: [], options: [])
+        ])
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                            didReceive response: UNNotificationResponse) async {
+        let peer = response.notification.request.content.userInfo["peer"] as? String ?? ""
+        let text = (response as? UNTextInputNotificationResponse)?.userText
+        let action = response.actionIdentifier
+        await MainActor.run { self.handleResponse(action: action, peer: peer, text: text) }
+        // Keep the app running until the gateway has answered, up to 20 seconds.
+        for _ in 0..<40 {
+            if await MainActor.run(body: { self.outbox.isEmpty }) { break }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+    }
+
+    private func handleResponse(action: String, peer: String, text: String?) {
+        guard !peer.isEmpty, paired else { return }
+        let body: String
+        if action == "reply", let text, !text.isEmpty { body = text }
+        else if action == "later" { body = "الان نمی‌توانم صحبت کنم. بعداً تماس می‌گیرم." }
+        else { return }
+        holdBackground(seconds: 22)
+        startBrowsing()
+        queueSms(to: peer, body: body)
+        connect()
+    }
 
     private func handleAlert(_ packet: Data) {
         guard let plain = try? DPBCrypto.openPacket(packet, code: Storage.pairingCode),
@@ -248,24 +404,27 @@ final class AppModel: NSObject, ObservableObject, UNUserNotificationCenterDelega
               abs(Date().timeIntervalSince1970 - sent / 1000) < 120, seq > lastAlert else { return }
         lastAlert = seq
         let number = alert["n"] as? String ?? ""
-        let shown = previews ? number : ""
+        let shown = previews ? name(for: number) : ""
         switch kind {
-        case "sms": post(id: "sms-\(seq)", title: "پیامک جدید", body: shown)
-        case "ringing": post(id: "call", title: "تماس ورودی روی سامسونگ", body: shown)
+        case "sms": post(id: "sms-\(seq)", title: "پیامک جدید", body: shown, category: "SMS", peer: number)
+        case "ringing": post(id: "call", title: "تماس ورودی روی سامسونگ", body: shown, category: "CALL", peer: number)
         default: break
         }
         // iOS allows a few seconds of work after a BLE wake-up: try to fetch the details over Wi-Fi.
         guard UIApplication.shared.applicationState == .background else { return }
-        if background == .invalid {
-            background = UIApplication.shared.beginBackgroundTask { [weak self] in
-                MainActor.assumeIsolated { self?.finishBackground() }
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
-                MainActor.assumeIsolated { self?.finishBackground() }
-            }
-        }
+        holdBackground(seconds: 8)
         startBrowsing()
         connect()
+    }
+
+    private func holdBackground(seconds: Double) {
+        guard UIApplication.shared.applicationState != .active, background == .invalid else { return }
+        background = UIApplication.shared.beginBackgroundTask { [weak self] in
+            MainActor.assumeIsolated { self?.finishBackground() }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
+            MainActor.assumeIsolated { self?.finishBackground() }
+        }
     }
 
     private func finishBackground() {
@@ -280,19 +439,23 @@ final class AppModel: NSObject, ObservableObject, UNUserNotificationCenterDelega
         let direction = body["dir"] as? String
         if kind == "sms", direction == "in" {
             let peer = body["peer"] as? String ?? ""
-            post(id: "sms-\(seq)", title: previews ? peer : "پیامک جدید",
-                 body: previews ? (body["body"] as? String ?? "") : "")
+            post(id: "sms-\(seq)", title: previews ? name(for: peer) : "پیامک جدید",
+                 body: previews ? (body["body"] as? String ?? "") : "", category: "SMS", peer: peer)
         } else if kind == "call", direction == "incoming", body["state"] as? String == "ringing",
                   Date().timeIntervalSince1970 - ((body["time"] as? NSNumber)?.doubleValue ?? 0) / 1000 < 60 {
-            post(id: "call", title: "تماس ورودی روی سامسونگ", body: previews ? (body["number"] as? String ?? "") : "")
+            let number = body["number"] as? String ?? ""
+            post(id: "call", title: "تماس ورودی روی سامسونگ", body: previews ? name(for: number) : "",
+                 category: "CALL", peer: number)
         }
     }
 
-    private func post(id: String, title: String, body: String) {
+    private func post(id: String, title: String, body: String, category: String, peer: String) {
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
         content.sound = .default
+        content.categoryIdentifier = category
+        content.userInfo = ["peer": peer]
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
     }
 

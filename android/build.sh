@@ -12,10 +12,22 @@ rm -rf $OUT && mkdir -p $OUT/gen $OUT/classes $OUT/lib
 
 aapt2 compile --dir app/res -o $OUT/res.zip
 aapt2 link -o $OUT/base.apk -I "$ANDROID_JAR" --manifest app/AndroidManifest.xml --java $OUT/gen \
-  --min-sdk-version 28 --target-sdk-version 33 --version-code 1 --version-name 1.0.0 $OUT/res.zip
+  --min-sdk-version 28 --target-sdk-version 33 --version-code 2 --version-name 1.1.0 $OUT/res.zip
 
 javac -nowarn --release 8 -d $OUT/classes $(find $OUT/gen -name '*.java')
-"$KOTLIN_HOME/bin/kotlinc" core/*.kt app/src/*.kt -no-jdk -no-reflect -cp "$ANDROID_JAR:$OUT/classes" -d $OUT/classes \
+# Stub of the API 26 USSD callback class: only used to compile, never packaged.
+mkdir -p $OUT/stub $OUT/stubsrc
+cat > $OUT/stubsrc/'TelephonyManager$UssdResponseCallback.java' <<'JAVA'
+package android.telephony;
+public abstract class TelephonyManager$UssdResponseCallback {
+    public TelephonyManager$UssdResponseCallback() {}
+    public void onReceiveUssdResponse(TelephonyManager t, String request, CharSequence response) {}
+    public void onReceiveUssdResponseFailed(TelephonyManager t, String request, int code) {}
+}
+JAVA
+javac -nowarn --release 8 -cp "$ANDROID_JAR" -d $OUT/stub $OUT/stubsrc/*.java
+javac -nowarn --release 8 -cp "$ANDROID_JAR:$OUT/stub" -d $OUT/classes app/java/*.java
+"$KOTLIN_HOME/bin/kotlinc" core/*.kt app/src/*.kt -no-jdk -no-reflect -cp "$ANDROID_JAR:$OUT/classes:$OUT/stub" -d $OUT/classes \
   -jvm-target 1.8 -Xlambdas=class -Xsam-conversions=class -Xstring-concat=inline
 
 # dx cannot read module descriptors or multi-release class folders
@@ -39,5 +51,5 @@ zipalign -f -p 4 $OUT/unsigned.apk $OUT/aligned.apk
   -alias dpb -keyalg RSA -keysize 3072 -validity 10000 -dname "CN=DualPhone Bridge"
 mkdir -p ../dist
 apksigner sign --ks "$KEYSTORE" --ks-pass "pass:$KEYPASS" --key-pass "pass:$KEYPASS" \
-  --v4-signing-enabled false --out ../dist/DPB-Gateway-1.0.0.apk $OUT/aligned.apk
-apksigner verify --verbose ../dist/DPB-Gateway-1.0.0.apk
+  --v4-signing-enabled false --out ../dist/DPB-Gateway-1.1.0.apk $OUT/aligned.apk
+apksigner verify --verbose ../dist/DPB-Gateway-1.1.0.apk

@@ -11,6 +11,10 @@ object DpbCrypto {
     /** Crockford base32: no I, L, O, U. 20 symbols = 100 bits. */
     private const val ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 
+    fun sha256Hex(text: String): String =
+        java.security.MessageDigest.getInstance("SHA-256").digest(text.toByteArray())
+            .joinToString("") { "%02x".format(it) }
+
     fun randomBytes(n: Int) = ByteArray(n).also { random.nextBytes(it) }
 
     fun newPairingCode(): String = (1..20).map { ALPHABET[random.nextInt(32)] }.joinToString("")

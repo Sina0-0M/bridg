@@ -19,6 +19,18 @@ enum Storage {
         try? data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 
+    private static var contactsFile: URL { file.deletingLastPathComponent().appendingPathComponent("contacts.json") }
+
+    static func loadContacts() -> ContactBook {
+        guard let data = try? Data(contentsOf: contactsFile) else { return ContactBook() }
+        return (try? JSONDecoder().decode(ContactBook.self, from: data)) ?? ContactBook()
+    }
+
+    static func saveContacts(_ book: ContactBook) {
+        guard let data = try? JSONEncoder().encode(book) else { return }
+        try? data.write(to: contactsFile, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
+
     private static let query: [String: Any] = [
         kSecClass as String: kSecClassGenericPassword,
         kSecAttrService as String: "ir.dpb.companion",
